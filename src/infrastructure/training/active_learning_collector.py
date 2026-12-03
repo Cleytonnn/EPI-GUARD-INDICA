@@ -271,6 +271,35 @@ class ActiveLearningCollector(ITrainingSampleCollector):
                 continue
         return samples
 
+    def find_sample_for_alert(self, alert_path: str | Path) -> dict[str, Any] | None:
+        """Localiza a amostra de treinamento correspondente a uma imagem de alerta."""
+        alert_path = Path(alert_path)
+        name = alert_path.stem.lower()
+
+        all_samples = []
+        for status in ALL_STATUSES:
+            all_samples.extend(self.list_samples(status))
+
+        # 1. Tentar correspondência exata por ID contido no nome do alerta
+        for s in all_samples:
+            if s["id"].lower() in name or name in s["id"].lower():
+                return s
+
+        # 2. Tentar por vídeo (source) e tempo
+        for s in all_samples:
+            src = Path(s.get("source", "")).stem.lower()
+            v_time = str(s.get("video_time", "")).replace(":", "-")
+            if src and src in name and (not v_time or v_time in name):
+                return s
+
+        # 3. Fallback: retornar a amostra mais recente do mesmo vídeo ou a mais recente geral
+        for s in all_samples:
+            src = Path(s.get("source", "")).stem.lower()
+            if src and src in name:
+                return s
+
+        return all_samples[0] if all_samples else None
+
     def review(self, sample_id: str, action: str) -> str:
         """Aplica a decisão do revisor e move a amostra.
 
@@ -288,11 +317,19 @@ class ActiveLearningCollector(ITrainingSampleCollector):
             raise ValueError(f"Ação de revisão inválida: {action}")
 
         with self._lock:
-            src = self.output_dir / STATUS_PENDING
-            meta_path = src / f"{sample_id}.json"
-            if not meta_path.exists():
-                raise FileNotFoundError(f"Amostra pendente não encontrada: {sample_id}")
+            found_status = None
+            meta_path = None
+            for st in ALL_STATUSES:
+                p = self.output_dir / st / f"{sample_id}.json"
+                if p.exists():
+                    found_status = st
+                    meta_path = p
+                    break
 
+            if meta_path is None or found_status is None:
+                raise FileNotFoundError(f"Amostra não encontrada: {sample_id}")
+
+            src = self.output_dir / found_status
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             dets: list[dict[str, Any]] = meta.get("detections", [])
 
@@ -309,7 +346,13 @@ class ActiveLearningCollector(ITrainingSampleCollector):
             dest = self.output_dir / dest_status
             dest.mkdir(parents=True, exist_ok=True)
 
-            shutil.move(str(src / f"{sample_id}.jpg"), str(dest / f"{sample_id}.jpg"))
+            img_src = src / f"{sample_id}.jpg"
+            img_dst = dest / f"{sample_id}.jpg"
+            if img_src.exists() and img_src != img_dst:
+                shutil.move(str(img_src), str(img_dst))
+            elif not img_dst.exists() and img_src.exists():
+                shutil.copy2(str(img_src), str(img_dst))
+
             txt_src = src / f"{sample_id}.txt"
             if txt_src.exists():
                 txt_src.unlink()
@@ -317,9 +360,11 @@ class ActiveLearningCollector(ITrainingSampleCollector):
                 self._to_yolo(dets, meta.get("width", 1), meta.get("height", 1)), encoding="utf-8"
             )
             (dest / f"{sample_id}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            meta_path.unlink()
 
-            if self._pending_count is not None:
+            if meta_path.exists() and meta_path != (dest / f"{sample_id}.json"):
+                meta_path.unlink()
+
+            if found_status == STATUS_PENDING and self._pending_count is not None:
                 self._pending_count = max(0, self._pending_count - 1)
             return dest_status
 

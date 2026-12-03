@@ -157,7 +157,66 @@ class EvidenceView(ctk.CTkFrame):
             bg=BG_INPUT,
             highlightthickness=0,
         )
-        self.preview_canvas.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 15))
+        self.preview_canvas.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 5))
+
+        # Ações de Revisão e Aprendizado Ativo (Falso Alerta / Correção)
+        actions_frame = ctk.CTkFrame(preview_card, fg_color="transparent")
+        actions_frame.grid(row=2, column=0, sticky="ew", padx=15, pady=(0, 4))
+        for col in range(4):
+            actions_frame.grid_columnconfigure(col, weight=1)
+
+        self.review_buttons = [
+            ctk.CTkButton(
+                actions_frame,
+                text="✅ Correto",
+                font=FONT_BODY_BOLD,
+                fg_color=COLOR_SUCCESS,
+                hover_color="#059669",
+                height=32,
+                command=lambda: self._review_alert("correto"),
+            ),
+            ctk.CTkButton(
+                actions_frame,
+                text="🟢 Falso Alarme",
+                font=FONT_BODY_BOLD,
+                fg_color="#1d4ed8",
+                hover_color="#1e40af",
+                height=32,
+                command=lambda: self._review_alert("falso_alarme"),
+            ),
+            ctk.CTkButton(
+                actions_frame,
+                text="👤 Civil",
+                font=FONT_BODY_BOLD,
+                fg_color="#475569",
+                hover_color="#64748b",
+                height=32,
+                command=lambda: self._review_alert("civil"),
+            ),
+            ctk.CTkButton(
+                actions_frame,
+                text="🗑️ Descartar",
+                font=FONT_BODY_BOLD,
+                fg_color="#b91c1c",
+                hover_color="#991b1b",
+                height=32,
+                command=lambda: self._review_alert("descartar"),
+            ),
+        ]
+        for col, btn in enumerate(self.review_buttons):
+            btn.grid(row=0, column=col, sticky="ew", padx=2)
+
+        self.review_status_lbl = ctk.CTkLabel(
+            preview_card,
+            text="Analise o alerta: aponte 'Falso Alarme' para a IA auto-aprender.",
+            font=FONT_SMALL,
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        self.review_status_lbl.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 10))
+
+        self.current_sample = None
+        self._set_review_buttons_state("disabled")
 
     def _refresh_data(self) -> None:
         for child in self.images_scroll.winfo_children():
@@ -191,17 +250,39 @@ class EvidenceView(ctk.CTkFrame):
             )
             btn.pack(fill="x", pady=2, padx=2)
 
+    def _set_review_buttons_state(self, state: str) -> None:
+        for btn in self.review_buttons:
+            btn.configure(state=state)
+
     def _display_image(self, img_path_str: str) -> None:
         self.selected_image_path = img_path_str
         path_obj = Path(img_path_str)
         self.preview_header.configure(text=f"Evidência: {path_obj.name}")
+
+        collector = getattr(self.container, "training_collector", None)
+        self.current_sample = collector.find_sample_for_alert(img_path_str) if collector else None
+
+        if self.current_sample:
+            st = self.current_sample.get("status", "pendente")
+            sample_id = self.current_sample.get("id", "—")
+            self.review_status_lbl.configure(
+                text=f"🧠 Amostra IA vinculada: {sample_id} [Status: {st}]",
+                text_color=TEXT_SECONDARY,
+            )
+            self._set_review_buttons_state("normal")
+        else:
+            self.review_status_lbl.configure(
+                text="⚠️ Amostra de treino não encontrada para este alerta.",
+                text_color=TEXT_MUTED,
+            )
+            self._set_review_buttons_state("disabled")
 
         try:
             pil_img = Image.open(img_path_str)
             w, h = pil_img.size
 
             canvas_w = max(self.preview_canvas.winfo_width(), 400)
-            canvas_h = max(self.preview_canvas.winfo_height(), 300)
+            canvas_h = max(self.preview_canvas.winfo_height(), 260)
 
             scale = min(canvas_w / w, canvas_h / h)
             new_w = max(int(w * scale), 1)
@@ -215,6 +296,28 @@ class EvidenceView(ctk.CTkFrame):
         except Exception as e:
             self.preview_canvas.delete("all")
             self.preview_canvas.create_text(200, 150, text=f"Erro ao carregar imagem: {e}", fill="#ef4444")
+
+    def _review_alert(self, action: str) -> None:
+        if not getattr(self, "current_sample", None):
+            return
+        collector = getattr(self.container, "training_collector", None)
+        if not collector:
+            return
+
+        sample_id = self.current_sample.get("id")
+        try:
+            dest = collector.review(sample_id, action)
+            action_names = {
+                "correto": "Alerta confirmado como Correto",
+                "falso_alarme": "Falso Alarme apontado! IA atualizada para auto-aprender",
+                "civil": "Marcado como Civil / Pedestre",
+                "descartar": "Descartado",
+            }
+            msg = f"✔️ {action_names.get(action, action)} (Destino: {dest})"
+            self.review_status_lbl.configure(text=msg, text_color=COLOR_SUCCESS)
+            self.current_sample["status"] = dest
+        except Exception as e:
+            self.review_status_lbl.configure(text=f"❌ Erro ao revisar alerta: {e}", text_color="#ef4444")
 
     def _open_alerts_folder(self) -> None:
         p = Path(self.container.settings.alerts.save_dir).resolve()
